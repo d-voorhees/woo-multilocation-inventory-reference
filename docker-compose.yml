@@ -1,0 +1,75 @@
+services:
+  db:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-wordpress}
+      MYSQL_USER: ${MYSQL_USER:-wordpress}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-wordpress}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpassword}
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mock-erp:
+    build: ./mock-erp
+    restart: unless-stopped
+    ports:
+      - "${MOCK_ERP_PORT:-8080}:8080"
+    volumes:
+      - erp_data:/data
+    environment:
+      MM_ERP_STORAGE: /data/stock.json
+      MM_ERP_FAILURE_RATE: ${MM_ERP_FAILURE_RATE:-0.05}
+
+  wordpress:
+    image: wordpress:6.6-php8.2-apache
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      mock-erp:
+        condition: service_started
+    ports:
+      - "${WORDPRESS_PORT:-8081}:80"
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_USER: ${MYSQL_USER:-wordpress}
+      WORDPRESS_DB_PASSWORD: ${MYSQL_PASSWORD:-wordpress}
+      WORDPRESS_DB_NAME: ${MYSQL_DATABASE:-wordpress}
+      MM_INVENTORY_WEBHOOK_SECRET: ${MM_INVENTORY_WEBHOOK_SECRET:-dev-webhook-secret-change-me}
+      MM_INVENTORY_ERP_BASE_URL: http://mock-erp:8080
+    volumes:
+      - wp_data:/var/www/html
+      - ./:/var/www/html/wp-content/plugins/woo-multilocation-inventory-reference
+      - ./docker/wordpress/mu-plugins:/var/www/html/wp-content/mu-plugins
+      - ./docker/wordpress/setup.sh:/docker-entrypoint-initwp.d/setup.sh
+
+  wpcli:
+    image: wordpress:cli-php8.2
+    depends_on:
+      - wordpress
+      - db
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_USER: ${MYSQL_USER:-wordpress}
+      WORDPRESS_DB_PASSWORD: ${MYSQL_PASSWORD:-wordpress}
+      WORDPRESS_DB_NAME: ${MYSQL_DATABASE:-wordpress}
+    volumes:
+      - wp_data:/var/www/html
+      - ./:/var/www/html/wp-content/plugins/woo-multilocation-inventory-reference
+      - ./docker/wordpress/mu-plugins:/var/www/html/wp-content/mu-plugins
+    user: "33:33"
+    entrypoint: wp
+    command: "--info"
+    profiles:
+      - cli
+
+volumes:
+  db_data:
+  wp_data:
+  erp_data:
