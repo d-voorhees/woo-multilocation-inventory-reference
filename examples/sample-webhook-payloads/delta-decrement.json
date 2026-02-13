@@ -1,0 +1,8 @@
+{
+  "event_id": "evt-sample-002",
+  "sku": "DEMO-SKU-001",
+  "location_id": "LOC-002",
+  "quantity": -2,
+  "source_timestamp": "2026-06-18T12:05:00Z",
+  "mode": "delta"
+}
