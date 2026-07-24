@@ -1,23 +1,25 @@
 # WooCommerce Multi-Location Inventory Sync (Reference)
 
-Multi-location retail on WooCommerce breaks down the moment stock lives in more than one physical place and more than one system writes to it. Native Woo tracks a single quantity per SKU. Marketplace plugins bolt on location pickers without solving sync, ordering, conflict resolution, or reconciliation against the system that actually holds the truth (your ERP, POS, or WMS). Naive approaches (synchronous webhooks that update post meta inline, cron jobs that overwrite totals, or "just use meta fields") fail under concurrent sales, partial fulfillment, and register adjustments. This repo shows the architecture that survives those constraints.
+WooCommerce tracks a single stock quantity per SKU. Multi-location retailers need inventory that receives updates from multiple sources simultaneously, handles conflicting writes without data loss, and stays reconciled against an ERP. Native WooCommerce and the marketplace plugins that bolt on location pickers do not solve sync ordering, conflict resolution, or reconciliation against the system that holds the truth. This repo shows the architecture that survives those constraints: webhook ingestion, queue-based processing, configurable conflict resolution, daily reconciliation, and a dead-letter queue for failures that need human review.
+
+For the full technical narrative on the conflict resolution design, the delta-merge dead end, and the reconciliation decisions, see the companion post: https://dvoorhees.com/2026/02/10/woocommerce-multi-location-inventory-sync-architecture-that-survives-concurrent-writes/
 
 ## Scope and intent
 
-This is a **reference architecture**, not a turnkey plugin. It is sanitized public code: no client integrations, no proprietary endpoints, no real ERP credentials. External inventory is represented by a mock adapter you can run locally. The value is in the patterns (webhook intake, queue workers, per-product locking, conflict strategies, dead letters, daily reconciliation) and the documentation that explains why each piece exists.
+This is a reference architecture, not a turnkey plugin. The code is sanitized for public use: no client integrations, no proprietary endpoints, no real ERP credentials. External inventory is represented by a mock adapter you can run locally. The value is in the patterns and the documentation that explains why each piece exists.
 
 ## What this repo demonstrates
 
-- Seven-location inventory model with per-location stock meta on product variations
-- HMAC-authenticated inbound webhook that never processes inline (validate, persist, queue, 202)
-- Idempotent event intake via `event_id` with replay protection
-- Action Scheduler workers with per-product locking and exponential backoff
-- Dead letter queue surfaced in admin with manual replay
-- Two conflict resolution strategies: last-writer-wins and delta merge
+- Seven-location inventory model with per-location stock stored as product variation meta
+- HMAC-authenticated inbound webhook that validates, persists, and queues without processing inline (returns 202 immediately)
+- Idempotent event intake via `event_id` with replay protection, so duplicate POSTs from network retries never schedule duplicate jobs
+- Action Scheduler workers with per-product locking (transient-based) and exponential backoff on failure
+- Dead-letter queue surfaced in WordPress admin with manual replay capability
+- Two conflict resolution strategies shipped side by side: last-writer-wins (timestamp ordering, simple and auditable when the ERP is authoritative) and delta merge (applies relative increments from each source, required when both the ERP and online sales write concurrently)
 - Outbound order-completion sync to ERP with correlation IDs and retry handling
-- Partial-fulfillment support via per-line-item location meta
-- Daily reconciliation job with filterable admin report and Markdown export
-- Mock ERP with intentional latency and random failures for resilience testing
+- Partial-fulfillment support via per-line-item location meta, so a single order can ship from multiple locations
+- Daily reconciliation job that compares WooCommerce stock against ERP state, with a filterable admin report and Markdown export
+- Mock ERP server with intentional latency (up to 3 seconds) and random failures (5% rate) for resilience testing
 - Docker Compose environment that boots WordPress, MySQL, and the mock ERP together
 
 ## Architecture overview
@@ -47,10 +49,34 @@ flowchart LR
 
 Deeper diagrams and sequence charts: [docs/architecture-overview.md](docs/architecture-overview.md)
 
+## Repository structure
+
+```
+woo-multilocation-inventory-reference/
+├── woo-multilocation-inventory-reference.php   Plugin bootstrap
+├── src/
+│   ├── Admin/              DeadLetterPage, ReconciliationPage
+│   ├── Exceptions/         Conflict, Signature, Timeout, Validation
+│   ├── Locations/          LocationRegistry, StockRepository
+│   ├── Outbound/           ErpClient, OrderCompletionHandler
+│   ├── Queue/              DeadLetterStore, InboundProcessor, JobLocker, OutboundProcessor
+│   ├── Reconciliation/     DailyReconciler, DiscrepancyStore, Reporter
+│   ├── Resolution/         DeltaMergeResolver, LastWriterWinsResolver, ResolverInterface
+│   ├── Support/            Logger, Migrations
+│   ├── Webhooks/           InboundController, PayloadValidator, SignatureVerifier
+│   └── Plugin.php
+├── docker/wordpress/       Docker configuration for the local dev environment
+├── mock-erp/               Express server simulating an external inventory system
+├── tests/                  PHPUnit: resolvers, signature verification, job locking, reconciliation
+├── docs/                   Architecture, conflict resolution, operations, deployment, webhook protocol
+├── examples/               Sample webhook payloads and signing helper
+└── bin/setup.sh            Automated local environment setup
+```
+
 ## Quick start
 
 ```bash
-git clone <repo-url> woo-multilocation-inventory-reference
+git clone https://github.com/d-voorhees/woo-multilocation-inventory-reference.git
 cd woo-multilocation-inventory-reference
 cp .env.example .env
 chmod +x bin/setup.sh
@@ -65,51 +91,51 @@ composer install
 docker compose run --rm --entrypoint sh wpcli -c '...'  # see bin/setup.sh
 ```
 
-**Admin login:** http://localhost:8081/wp-admin  
-User: `admin` / Password: `admin`
+Admin login: http://localhost:8081/wp-admin (user: `admin`, password: `admin`)
 
-### Walkthrough: inbound webhook to reconciliation
+## Walkthrough: inbound webhook to reconciliation
 
-1. **Send a signed stock update**
+**1. Send a signed stock update**
 
 ```bash
 php examples/signing-helper.php http://localhost:8081
 # copy and run the printed curl command
 ```
 
-2. **Process the queue**
+**2. Process the queue**
 
 ```bash
 docker compose run --rm --entrypoint wp wpcli action-scheduler run --due-now
 ```
 
-3. **Verify stock** in the product editor or via WP-CLI:
+**3. Verify stock** in the product editor or via WP-CLI:
 
 ```bash
 docker compose run --rm --entrypoint wp wpcli post meta get <product_id> _mm_inv_stock_LOC-001
 ```
 
-4. **Trigger a conflict** (last-writer-wins mode):
+**4. Trigger a conflict** (in last-writer-wins mode):
 
 ```bash
-# Simulate register override at ERP
+# Simulate a register override at the ERP
 curl -X POST http://localhost:8080/admin/conflict \
   -H 'Content-Type: application/json' \
   -d '{"sku":"DEMO-SKU-001","location_id":"LOC-001","quantity":3}'
 
-# Send webhook with older source_timestamp (see examples/sample-webhook-payloads/)
+# Then send a webhook with an older source_timestamp
+# (see examples/sample-webhook-payloads/)
 ```
 
-5. **Run reconciliation:** WooCommerce → Inventory Sync → Run Reconciliation Now
+**5. Run reconciliation:** WooCommerce, then Inventory Sync, then Run Reconciliation Now
 
-6. **Export report:** same page → Export Markdown
+**6. Export report:** same page, Export Markdown
 
-## Components
+## Component documentation
 
 | Component | Doc |
 | --- | --- |
 | Webhook intake and HMAC auth | [docs/webhook-protocol.md](docs/webhook-protocol.md) |
-| Conflict resolution | [docs/conflict-resolution-strategies.md](docs/conflict-resolution-strategies.md) |
+| Conflict resolution strategies | [docs/conflict-resolution-strategies.md](docs/conflict-resolution-strategies.md) |
 | Reconciliation | [docs/reconciliation.md](docs/reconciliation.md) |
 | Operations runbook | [docs/operational-playbook.md](docs/operational-playbook.md) |
 | Production deployment notes | [docs/deployment-considerations.md](docs/deployment-considerations.md) |
@@ -117,30 +143,23 @@ curl -X POST http://localhost:8080/admin/conflict \
 
 ## Design decisions and tradeoffs
 
-**Action Scheduler over custom tables or Redis queues.** WooCommerce already ships Action Scheduler. It gives retries, admin visibility, and grouping without operating a second queue infrastructure. Tradeoff: on very high volume catalogs you need a dedicated runner and possibly the high-volume plugin. For seven retail locations and SKU counts in the low tens of thousands, it is the right default.
+**Action Scheduler over custom tables or Redis queues.** WooCommerce ships Action Scheduler. It provides retries, admin visibility, and grouping without operating a second queue infrastructure. The tradeoff is throughput: very high-volume catalogs need a dedicated runner and possibly the Action Scheduler high-volume plugin. For seven retail locations and SKU counts in the low tens of thousands, Action Scheduler is the right default.
 
-**Last-writer-wins as default, delta merge as the bidirectional option.** When the ERP is authoritative and Woo is read-mostly for stock display, absolute sets with timestamp ordering are simple and auditable. When registers and online both write, absolute overwrites lose data. Delta merge applies increments from each source. We ship both because the correct choice depends on write direction, not on what is easier to code.
+**Last-writer-wins as default, delta merge as the bidirectional option.** When the ERP is authoritative and WooCommerce is read-mostly for stock display, absolute sets with timestamp ordering are simple and auditable. When registers and online both write, absolute overwrites lose data. Delta merge applies increments from each source. Both strategies are included because the correct choice depends on the write direction of the integration, and that varies by retailer.
 
-**Idempotency at the webhook layer via `event_id`.** Network retries are guaranteed. Storing the event before enqueueing means a duplicate POST never schedules two jobs. Tradeoff: the table grows and needs retention policy in production. The alternative (idempotent workers only) still wastes compute and can race before the lock is acquired.
+**Idempotency at the webhook layer via `event_id`.** Network retries are guaranteed to happen. Storing the event before enqueueing means a duplicate POST never schedules two jobs. The tradeoff is that the event table grows and needs a retention policy in production. The alternative (making workers idempotent without deduplicating at intake) still wastes compute and can race before the lock is acquired.
 
-**Per-product locking via transients.** Cheap, works in single-node WordPress, prevents two workers from writing the same SKU concurrently. Tradeoff: requires shared object cache for multi-node WordPress. Production deployments should use Redis-backed transients.
+**Per-product locking via transients.** Cheap, works in single-node WordPress, prevents two workers from writing the same SKU concurrently. The tradeoff is that multi-node WordPress deployments require a shared object cache. Production should use Redis-backed transients.
 
-**Async webhook response (202).** ERP timeouts and ERP slowness should not block the caller. The mock ERP injects up to 3s latency and 5% failures to prove the point. Inline processing would pass that pain to the webhook sender.
+**Async webhook response (202).** ERP timeouts and ERP slowness should not block the caller. The mock ERP injects up to 3 seconds of latency and 5% failures to prove the point. Inline processing would pass that cost to the webhook sender.
 
-**Reconciliation as compare-only.** This repo records discrepancies; it does not auto-heal. Auto-healing without human review causes silent data loss when the bug is in your own sync logic. Operations gets a Markdown export and decides.
+**Reconciliation is compare-only.** The reconciliation job records discrepancies; it does not auto-heal. Auto-healing without human review causes silent data loss when the bug is in your own sync logic. Operations gets a Markdown export and decides.
 
-## What this repo is not
+## What this does not do
 
-- Not a packaged plugin for WooCommerce.com distribution
-- Not connected to any specific ERP, POS, or WMS vendor
-- Not a substitute for discovery on your actual integration constraints (SKU mapping, bundle handling, returns, transfers between locations)
-- Not production-hardened auth, monitoring, or secret management out of the box
+This repo is not a packaged plugin for WooCommerce.com distribution. It is not connected to any specific ERP, POS, or WMS vendor; the mock ERP demonstrates the integration pattern without coupling to a proprietary API. It does not handle SKU mapping, bundle decomposition, returns, or transfers between locations, all of which require discovery on the actual integration's constraints. It does not include production-hardened authentication, monitoring, or secret management.
 
-## Why this exists
-
-Almost no contract WooCommerce developer can point to public, credible multi-location inventory work. This repository is the proof point behind that capability: patterns extracted from real integrations across seven physical retail locations, rebuilt as a reviewable reference by [Medium & Message](https://mediumandmessage.com).
-
-## Development
+## Tests
 
 ```bash
 composer install
@@ -149,9 +168,9 @@ composer test
 
 PHPUnit covers resolvers, signature verification, job locking, and reconciliation reporting. CI runs on push via GitHub Actions.
 
-## Repository name
+## Why this exists
 
-Current name: `woo-multilocation-inventory-reference`. Shorter alternatives if you fork: `woo-ml-inventory-ref`, `wc-multiloc-inventory`.
+Almost no contract WooCommerce developer can point to public, credible multi-location inventory work. This repository is the proof point behind that capability: patterns extracted from real integrations across seven physical retail locations, rebuilt as a reviewable reference by [Medium & Message](https://mediumandmessage.com).
 
 ## License
 
